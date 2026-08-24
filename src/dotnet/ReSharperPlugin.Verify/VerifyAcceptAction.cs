@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using JetBrains.Application.DataContext;
@@ -5,6 +6,7 @@ using JetBrains.Application.UI.Actions;
 using JetBrains.Application.UI.ActionsRevised.Menu;
 using JetBrains.Application.UI.ActionSystem.ActionsRevised.Menu;
 using JetBrains.ReSharper.UnitTestFramework.Execution;
+using JetBrains.Util;
 using VerifyTests.ExceptionParsing;
 #if RESHARPER
 using JetBrains.ReSharper.UnitTestExplorer.Session.Actions;
@@ -39,10 +41,12 @@ public abstract class VerifyAcceptActionBase :
         var resultManager = context.GetComponent<IUnitTestResultManager>();
 
         var accepted = false;
+        var failures = new List<string>();
+        var lookup = context.GetInlineLookup();
 
-        foreach (var (result, _) in context.GetVerifyResults())
+        foreach (var (result, _) in context.GetVerifyResults(failures))
         {
-            foreach (var file in result.New.Concat(result.NotEqual))
+            foreach (var file in result.ReceivedFiles())
             {
                 accepted |= Accept(file);
             }
@@ -54,6 +58,13 @@ public abstract class VerifyAcceptActionBase :
                     File.Delete(file);
                     accepted = true;
                 }
+            }
+
+            // An inline snapshot lives in the test source file, so accepting it splices the new
+            // text into that file rather than moving a received file over a verified one.
+            foreach (var entry in result.InlineEntries())
+            {
+                accepted |= InlineSnapshots.TryAccept(entry, lookup, failures);
             }
         }
 
@@ -72,6 +83,11 @@ public abstract class VerifyAcceptActionBase :
             {
                 resultManager.MarkOutdated(element);
             }
+        }
+
+        if (failures.Count > 0)
+        {
+            MessageBox.ShowError(string.Join("\n\n", failures));
         }
     }
 

@@ -27,13 +27,35 @@ public static class Extensions
         return CurrentPsiFileRequirement.FromDataContext(dataContext);
     }
 
+    /// <summary>
+    /// The pairs of a result whose received file is actually on disk, which is what "there is
+    /// something pending" means for a file snapshot.
+    /// <para>
+    /// One definition, because the menu update and the execute both need it and they have to agree:
+    /// an update that says yes to something the execute then skips is a menu item that does
+    /// nothing.
+    /// </para>
+    /// </summary>
+    public static IEnumerable<FilePair> ReceivedFiles(this Result result) =>
+        result.New
+            .Concat(result.NotEqual)
+            .Where(_ => File.Exists(_.Received));
+
     public static bool HasPendingCompare(this IDataContext context)
     {
+        var lookup = context.GetInlineLookup();
         foreach (var (result, _) in context.GetVerifyResults())
         {
-            foreach (var file in result.New.Concat(result.NotEqual))
+            if (result.ReceivedFiles().Any())
             {
-                if (File.Exists(file.Received))
+                return true;
+            }
+
+            // An inline snapshot has no received file. The two texts are in the inline queue, or
+            // staged under the intermediate (obj) directory when nothing owns one.
+            foreach (var entry in result.InlineEntries())
+            {
+                if (entry.CanCompare(lookup))
                 {
                     return true;
                 }
@@ -45,19 +67,27 @@ public static class Extensions
 
     public static bool HasPendingAccept(this IDataContext context)
     {
+        var lookup = context.GetInlineLookup();
         foreach (var (result, _) in context.GetVerifyResults())
         {
-            foreach (var file in result.New.Concat(result.NotEqual))
+            if (result.ReceivedFiles().Any())
             {
-                if (File.Exists(file.Received))
-                {
-                    return true;
-                }
+                return true;
             }
 
             foreach (var file in result.Delete)
             {
                 if (File.Exists(file))
+                {
+                    return true;
+                }
+            }
+
+            // An inline snapshot is accepted by rewriting the test source file, which the queue
+            // owner does on request, or which this plugin does itself from a staged patch.
+            foreach (var entry in result.InlineEntries())
+            {
+                if (entry.CanAccept(lookup))
                 {
                     return true;
                 }
@@ -115,7 +145,20 @@ public static class Extensions
         }
     }
 
-    public static IEnumerable<(Result, IUnitTestElement)> GetVerifyResults(this IDataContext context)
+    /// <summary>
+    /// Every parsed Verify failure in context.
+    /// </summary>
+    /// <param name="parseFailures">
+    /// Where a message that could not be parsed is reported, or null to say nothing about it.
+    /// <para>
+    /// Null from the menu update, which runs every time the menu opens: a parse failure used to
+    /// raise a modal dialog from there, so a single unreadable message put one in front of the
+    /// user on every right click, over and over, with no way to act on it. An execute passes a
+    /// collection, since that is a click that is about to do nothing and the reason is worth
+    /// having.
+    /// </para>
+    /// </param>
+    public static IEnumerable<(Result, IUnitTestElement)> GetVerifyResults(this IDataContext context, ICollection<string> parseFailures = null)
     {
         var session = context.GetData(UnitTestDataConstants.Session.CURRENT);
         if (session == null)
@@ -139,7 +182,7 @@ public static class Extensions
                 continue;
             }
 
-            var parsed = result.GetParseResult();
+            var parsed = result.GetParseResult(parseFailures);
             if (!parsed.Equals(default(Result)))
             {
                 yield return (parsed, element);
@@ -165,7 +208,7 @@ public static class Extensions
         return TryGetVerifyMessage(info.Message) != null;
     }
 
-    private static Result GetParseResult(this UnitTestResultData result)
+    private static Result GetParseResult(this UnitTestResultData result, ICollection<string> parseFailures)
     {
         var rawMessage = result.GetExceptionInfo(0).Message!;
         var message = TryGetVerifyMessage(rawMessage) ?? rawMessage;
@@ -175,14 +218,25 @@ public static class Extensions
         }
         catch (Exception exception)
         {
-            MessageBox.ShowError(
+            parseFailures?.Add(
                 exception.Message +
                 "\n\nNote that you might need to rerun tests before your changes take effect.");
             return default;
         }
     }
 
-    private static readonly string[] sectionMarkers = { "New:", "NotEqual:", "Equal:", "Delete:" };
+    // The inline headers are listed in their own right, since an inline only failure carries no
+    // file sections at all. They matched anyway - "InlineNew:" contains "New:" - but by accident
+    // of how they happen to be spelled, which is not something to rest a payload check on
+    private static readonly string[] sectionMarkers =
+    {
+        "New:",
+        "NotEqual:",
+        "Equal:",
+        "Delete:",
+        "InlineNew:",
+        "InlineNotEqual:"
+    };
 
     /// <summary>
     /// Normalises a test failure message down to the raw <c>VerifyException</c> payload that
@@ -266,16 +320,7 @@ public static class Extensions
     // received file still exists (ReceivedMaps drops stale records), deduplicated by received path.
     public static IReadOnlyList<FilePair> GetReceivedMaps(this IDataContext context)
     {
-        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var element in context.GetContextElements())
-        {
-            var directory = element.GetProjectDirectory();
-            if (directory != null)
-            {
-                directories.Add(directory);
-            }
-        }
-
+        var directories = context.GetProjectDirectories();
         if (directories.Count == 0)
         {
             return Array.Empty<FilePair>();
@@ -295,6 +340,34 @@ public static class Extensions
         }
 
         return pairs;
+    }
+
+    /// <summary>
+    /// Where the inline snapshots of the tests in context are looked for.
+    /// </summary>
+    /// <remarks>
+    /// One per action rather than one per entry, since it caches a socket listing and a directory
+    /// scan that every entry would otherwise repeat.
+    /// </remarks>
+    public static InlineLookup GetInlineLookup(this IDataContext context) =>
+        new(context.GetProjectDirectories());
+
+    // The projects the tests in context live in, which is as much of the disk as any of this has
+    // business reading: a received map and a staged inline patch both sit in the intermediate (obj)
+    // directory of the project that produced them.
+    public static IReadOnlyCollection<string> GetProjectDirectories(this IDataContext context)
+    {
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var element in context.GetContextElements())
+        {
+            var directory = element.GetProjectDirectory();
+            if (directory != null)
+            {
+                directories.Add(directory);
+            }
+        }
+
+        return directories;
     }
 
     // The project directory holds the obj directory the maps are written under. ReceivedMaps.Read

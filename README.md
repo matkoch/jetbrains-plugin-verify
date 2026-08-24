@@ -19,10 +19,48 @@
 
 ## Customization
 
-By default, Verify will open the diff tool automatically when a test fails. If you prefer using this plugin to review failed tests, you can set the `DiffEngine_Disabled` environment variable to `true` in the Unit Test Runner options:
+By default, Verify will open the diff tool automatically when a test fails. If you prefer using this plugin to review failed tests, you can set the `DiffEngine_Disabled` environment variable to `true` in the Unit Test Runner options. Note that this also switches off the routes [inline snapshots](#inline-snapshots) reach these actions through, so leave it unset when using those:
 
 - ReSharper: Options -> Tools -> Unit Testing -> Test Runner
 - Rider: Settings -> Build, Execution, Deployment -> Unit Testing -> Test Runner
 
 ![ReSharper Settings](doc/env-settings-resharper.png)
 ![Rider Settings](doc/env-settings-rider.png)
+
+## Inline snapshots
+
+[Inline snapshots](https://github.com/VerifyTests/Verify/blob/main/docs/inline-snapshots.md) keep the
+expected text in the test source file, as a string literal beside the code that produces it, instead
+of in a `.verified.` file. _Accept Received_ and _Compare Received/Verified_ handle those too:
+
+- _Accept Received_ splices the new snapshot into the source file, preserving its encoding, BOM and
+  line endings. A test that also produces `.verified.` files has both accepted in the one action.
+- _Compare Received/Verified_ shows the received text against the snapshot the test run was measured
+  against — what the source file held when the test ran, which is not the same as what it holds now
+  if it has been edited since.
+
+Requires Verify 32 or later.
+
+A pending inline snapshot lives in the inline queue, held by whichever process owns it —
+[DiffEngineTray](https://github.com/VerifyTests/DiffEngine/blob/main/docs/tray.md), or the
+[DiffEngineViewer](https://github.com/VerifyTests/DiffEngine/blob/main/docs/viewer.md) a test run
+launches. This plugin is a third surface onto that same queue, so no configuration is needed: accept
+here or accept in the viewer, whichever is in front of you, and both agree about what is still
+pending. Accepting asks the owner to write the source file, which is what keeps a single writer per
+file no matter how many surfaces are open.
+
+If nothing owns the queue — no viewer could be resolved, or `DiffEngine_InlineViewer` is `false` —
+Verify stages the snapshot under the test project's intermediate (`obj`) directory instead, and
+these actions fall back to that, applying the patch themselves. Staging needs the test project to be
+consuming Verify's build props, which is what tells Verify where that directory is; without it there
+is nothing to fall back to.
+
+A queue owner that exits while snapshots are still pending writes them out to the same place, so
+closing the tray or the viewer without reviewing does not lose them. These actions find those too,
+by scanning the projects the selected tests live in. Where a multi-targeted run left one snapshot
+per framework and the frameworks disagree, accepting is refused rather than picking one that was
+never shown; re-run the tests, or resolve it in the viewer.
+
+`DiffEngine_Disabled` switches off both routes, so an inline snapshot is then neither queued nor
+staged and there is nothing for these actions to work with. It still behaves as documented above for
+`.verified.` files.
